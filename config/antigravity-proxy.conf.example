@@ -35,3 +35,19 @@
 
 # Optional: timeout for the proxy exit IP query, in seconds.
 # ANTIGRAVITY_IP_INFO_TIMEOUT='6'
+
+# Optional: how long curl may spend on DNS, TCP and the TLS handshake when the
+# launcher verifies that Google is reachable through the proxy, in seconds.
+# Raise this when a distant node makes the TLS handshake slow; a value shorter
+# than the real handshake aborts healthy connections with
+# "SSL connection timeout" and the launcher reports that Google is unreachable.
+# ANTIGRAVITY_HEALTH_CONNECT_TIMEOUT='12'
+
+# Optional: overall budget for one reachability probe, in seconds.
+# ANTIGRAVITY_HEALTH_MAX_TIME='25'
+
+# Optional: number of reachability attempts before the launcher gives up.
+# ANTIGRAVITY_HEALTH_ATTEMPTS='4'
+
+# Optional: pause between reachability attempts, in seconds.
+# ANTIGRAVITY_HEALTH_DELAY='2'

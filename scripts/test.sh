@@ -9,6 +9,8 @@ MENU_BINARY="$APP/Contents/MacOS/AntigravityProxyMenu"
 ENGINE="$APP/Contents/Resources/AntigravityProxy"
 
 /bin/zsh -n "$ROOT_DIR/src/AntigravityProxy"
+/bin/zsh -n "$ROOT_DIR/tests/health-check.test.sh"
+/bin/zsh -n "$ROOT_DIR/tests/health-config.test.sh"
 OUTPUT_DIR="$TEST_OUTPUT" "$ROOT_DIR/scripts/build-app.sh"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
@@ -215,5 +217,15 @@ printf 'old server log\n' > "$STARTUP_TEST_HOME/Library/Logs/Antigravity/languag
   diagnose_startup "$main_start" "$main_first" "$server_start" "$server_first"
   (( SECONDS - started_at < 3 ))
 )
+
+# Regression test: proxy_healthy_once() must not abort a slow-but-working
+# proxy path. curl's --connect-timeout also covers the TLS handshake, and the
+# original 4s budget cut off healthy connections with "SSL connection timeout"
+# (curl 28), which made the launcher report that Google was unreachable.
+"$ROOT_DIR/tests/health-check.test.sh"
+
+# Regression test: the HEALTH_* tuning keys must be configurable through the
+# documented config file, not only through environment variables.
+"$ROOT_DIR/tests/health-config.test.sh"
 
 printf 'All tests passed.\n'
