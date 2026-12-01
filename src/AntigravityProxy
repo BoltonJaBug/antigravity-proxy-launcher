@@ -891,6 +891,6 @@ server_log_first=$(log_first_line "$server_log")
   --env "GRPC_PROXY=${GRPC_PROXY_URL}" \
   --env "NO_PROXY=${NO_PROXY_VALUE}" \
   -a "$ANTIGRAVITY_APP" \
-  --args --no-proxy-server
+  --args --no-proxy-server --remote-debugging-port=0
 
 diagnose_startup "$main_log_start" "$main_log_first" "$server_log_start" "$server_log_first"
