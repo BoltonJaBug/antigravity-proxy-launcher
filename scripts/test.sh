@@ -24,7 +24,7 @@ OUTPUT_DIR="$TEST_OUTPUT" "$ROOT_DIR/scripts/build-app.sh"
 [[ "$(/usr/bin/plutil -extract LSUIElement raw -o - "$APP/Contents/Info.plist")" == 'true' ]]
 [[ "$(/usr/bin/plutil -extract LSMultipleInstancesProhibited raw -o - "$APP/Contents/Info.plist")" == 'true' ]]
 
-"$LAUNCHER" --version | /usr/bin/grep -qx '1.5.0'
+"$LAUNCHER" --version | /usr/bin/grep -qx '1.6.0'
 [[ -x "$APP/Contents/Resources/AntigravityCLI.command" ]]
 
 TEST_CONFIG="$TEST_OUTPUT/nonexistent.conf"

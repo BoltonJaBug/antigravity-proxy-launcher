@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.6.0
+
+- Stop background status polling from opening a modal dialog. A failed probe used
+  to queue one `osascript` dialog per poll and steal focus from the menu.
+- Probe modes (`--status`, `--ip-info`, `--print-config`, `--check-region`,
+  `--auto-recover`) are now silent and report the reason on stdout.
+- A menu-bar-driven launch presents exactly one dialog: the engine no longer adds
+  its own dialog or notification on top of the menu bar's.
+- A repeated identical failure alerts at most once instead of on every cycle.
+- A poll that finds Antigravity running without the proxy no longer opens a modal
+  restart prompt; restart is confirmed from the menu instead.
+- Show the failure reason under the menu's failure detail.
+- Raise the proxy reachability budget so a slow TLS handshake is no longer
+  reported as "Google unreachable", and make the HEALTH_* budgets configurable.
+
 ## 1.5.0
 
 - Remove the Codex desktop proxy menu, commands, configuration, and diagnostics.
