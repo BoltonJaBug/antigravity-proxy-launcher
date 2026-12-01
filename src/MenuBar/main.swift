@@ -11,6 +11,8 @@ private struct RuntimeStatus {
     let appPath: String
     let configFile: String
     let agyCLIInstalled: Bool
+    /// Why the proxy is unusable, when the engine reported a reason.
+    let proxyError: String?
 
     init?(output: String) {
         var values: [String: String] = [:]
@@ -34,6 +36,7 @@ private struct RuntimeStatus {
         self.appPath = values["APP_PATH"] ?? ""
         self.configFile = values["CONFIG_FILE"] ?? ""
         self.agyCLIInstalled = values["AGY_CLI_INSTALLED"] == "1"
+        self.proxyError = values["PROXY_ERROR"].flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -103,6 +106,20 @@ private struct IPInfo {
 
     var menuTitle: String {
         isSuccess ? "IP 信息: \(address) · \(location) · \(networkType)" : "IP 信息: 获取失败"
+    }
+}
+
+/// Decides whether a failure dialog is due.
+///
+/// Extracted as a pure function so the rule is executable in tests: the menu bar
+/// has no test harness of its own, and a static grep cannot prove that a repeated
+/// failure is actually suppressed.
+enum AlertGate {
+    /// True when `reason` differs from the last presented reason. A recovered or
+    /// changed situation clears the latch at its call sites, which re-arms this.
+    static func shouldPresent(reason: String, lastPresented: String?) -> Bool {
+        guard !reason.isEmpty else { return false }
+        return lastPresented != reason
     }
 }
 
@@ -217,6 +234,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var promptedExistingPID: String?
     private var autoRecoverySuppressed = false
     private var lastFailureDetail: String?
+    // Every failure reason already presented as a dialog. Polling runs every
+    // 1-20s, so an ungated alert re-opened one modal dialog per cycle and made
+    // the rest of the menu unusable.
+    private var presentedFailureReason: String?
     private var agyCLIInstalled = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -313,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             launchObservationStartedAt = nil
             if startupWasPending {
-                recordFailure("Antigravity 在完成网络接管前退出，未能进入可用的代理会话。请确认节点和代理客户端正常，然后重新尝试启动。")
+                recordFailure("Antigravity 在完成网络接管前退出，未能进入可用的代理会话。请确认节点和代理客户端正常，然后重新尝试启动。", announce: false)
                 return
             }
         }
@@ -443,7 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenuItem.title = state.menuTitle
         proxyMenuItem.title = "代理: \(lastProxyURL)"
         updateIPInfoInterface()
-        failureDetailMenuItem.isHidden = lastFailureDetail == nil
+        failureDetailMenuItem.isHidden = lastFailureDetail == nil && lastStatusError == nil
         if operationProcess != nil {
             primaryMenuItem.title = "停止当前任务"
         } else if autoRecoverySuppressed {
@@ -614,14 +635,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleStatusOutput(_ output: String, exitCode: Int32) {
         guard exitCode == 0, let status = RuntimeStatus(output: output) else {
+            // The engine reports probe failures as STATUS_ERROR=<reason> so the
+            // menu can show why instead of a generic banner, without any UI.
+            let values = Self.keyValueOutput(output)
+            let reported = values["STATUS_ERROR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = output.trimmingCharacters(in: .whitespacesAndNewlines)
             state = .error("状态检查失败")
-            lastStatusError = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastStatusError = reported
+                ?? (raw.isEmpty ? "状态检查未返回结果（退出码 \(exitCode)）。" : raw)
             logger.write("Status check failed (\(exitCode)): \(lastStatusError ?? "unknown error")")
             updateInterface()
             return
         }
 
         lastStatusError = nil
+        // A recovered status re-arms alerting so a later, different failure is
+        // still surfaced once.
+        presentedFailureReason = nil
         let proxyChanged = lastProxyURL != "正在检测…" && lastProxyURL != status.proxyURL
         if proxyChanged {
             logger.write("Proxy configuration changed: \(status.proxyURL)")
@@ -658,10 +688,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 self.launchObservationStartedAt = nil
-                recordFailure("Antigravity 启动后 \(Int(directLaunchObservationTimeout)) 秒内未检测到官方主进程。请确认应用已安装且未被系统拦截，然后重新尝试启动。")
+                recordFailure("Antigravity 启动后 \(Int(directLaunchObservationTimeout)) 秒内未检测到官方主进程。请确认应用已安装且未被系统拦截，然后重新尝试启动。", announce: false)
                 return
             }
             state = .waitingForProxy(proxyReady: status.proxyIsReady)
+            // Keep the reason reachable without any dialog: the poll silently
+            // refreshes this, and the menu's failure detail shows it.
+            lastStatusError = status.proxyError
             updateInterface()
             scheduleRefresh(after: passiveRefreshInterval)
             return
@@ -694,7 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         guard status.proxyIsReady else {
-            recordFailure("代理 \(status.proxyURL) 不可用，未执行自动接管。请先打开代理客户端，或切换节点后点击“重新尝试启动 Antigravity”。")
+            recordFailure("代理 \(status.proxyURL) 不可用，未执行自动接管。请先打开代理客户端，或切换节点后点击“重新尝试启动 Antigravity”。", announce: false)
             return
         }
 
@@ -703,13 +736,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        // Settle on the state and let the user act. This runs on a 1-20s timer,
+        // so presenting confirmSafeRestart() here meant a modal window and
+        // NSApp.activate on every tick while an unproxied Antigravity stayed
+        // open -- the same focus-stealing loop this task removed elsewhere.
+        // The menu item becomes "安全重启 Antigravity 以应用代理" (updateInterface)
+        // and primaryAction() runs the confirmation from a real click.
         state = .restartRequired
         updateInterface()
-        guard promptedExistingPID != status.pid else { return }
-        promptedExistingPID = status.pid
-        if confirmSafeRestart() {
-            beginOperation(arguments: ["--noninteractive"], automatic: false)
-        }
     }
 
     @objc private func primaryAction(_ sender: Any?) {
@@ -717,8 +751,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopCurrentOperation()
             return
         }
+        // A restart the poll flagged is confirmed here, on a real click, rather
+        // than from the timer that detected it.
+        if case .restartRequired = state {
+            if confirmSafeRestart() {
+                beginOperation(arguments: ["--noninteractive"], automatic: false)
+            }
+            return
+        }
         autoRecoverySuppressed = false
         lastFailureDetail = nil
+        // Deliberately keep presentedFailureReason: retrying the same broken
+        // setup must not re-open the same dialog. It re-arms when a check
+        // succeeds or the failure reason changes.
         watchedPID = nil
         watchedSince = nil
         logger.write("Starting Antigravity retry from menu")
@@ -795,16 +840,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if isProxyCheck {
                     if code == 0 {
                         self.showAlert(title: "代理检查通过", message: "代理可以连接 Google，Antigravity 可以使用当前配置。")
+                        self.presentedFailureReason = nil
                         self.state = .checking
                         self.scheduleRefresh(after: 0.5)
                     } else {
+                        let reason = Self.menubarError(from: output)
+                            ?? (cleanOutput.isEmpty ? "请检查代理端口、节点和配置文件。" : cleanOutput)
                         self.state = .error("代理检查失败")
-                        self.showAlert(title: "代理检查失败", message: cleanOutput.isEmpty ? "请检查代理端口、节点和配置文件。" : cleanOutput)
+                        self.presentFailureAlert(title: "代理检查失败", message: reason)
                     }
                 } else if code == 0 {
                     if automatic {
                         self.logger.write("Automatic recovery completed")
                     }
+                    self.presentedFailureReason = nil
                     self.state = .checking
                     self.refreshIPInfoIfNeeded(force: true)
                     self.scheduleRefresh(after: 1.5)
@@ -814,7 +863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if automatic {
                         self.logger.write("Automatic recovery failed with exit code \(code)")
                     }
-                    self.recordFailure(reason)
+                    self.recordFailure(reason, announce: !automatic)
                 }
 
                 self.updateInterface()
@@ -841,7 +890,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scheduleRefresh(after: 1)
     }
 
-    private func recordFailure(_ reason: String) {
+    /// Records a launch failure.
+    ///
+    /// `announce` separates the two origins of a failure. A user-initiated
+    /// launch may present one dialog; automatic recovery is driven by the 1-20s
+    /// status poll, so alerting there re-opened a modal dialog on every cycle and
+    /// stole focus from the menu. Background failures only update the menu and
+    /// the log; the failure detail stays reachable from the menu entry.
+    private func recordFailure(_ reason: String, announce: Bool) {
         refreshTimer?.invalidate()
         refreshTimer = nil
         watchedPID = nil
@@ -852,7 +908,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state = .failed(Self.shortFailureSummary(reason))
         logger.write("Antigravity startup failed: \(reason)")
         updateInterface()
-        showAlert(title: "Antigravity 启动失败", message: reason)
+        guard announce else {
+            logger.write("Suppressed background failure dialog: \(reason)")
+            return
+        }
+        presentFailureAlert(title: "Antigravity 启动失败", message: reason)
+    }
+
+    /// Presents a failure dialog at most once per distinct reason.
+    ///
+    /// Failures reach this path from automatic recovery cycles as well as from
+    /// user actions, and a persistent problem (no proxy, unsupported region)
+    /// repeats the same reason. Alerting each time stacked modal dialogs that
+    /// stole focus from the menu, so a reason already shown is only recorded in
+    /// the log and the menu's failure detail until it changes.
+    private func presentFailureAlert(title: String, message: String) {
+        let reason = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard AlertGate.shouldPresent(reason: reason, lastPresented: presentedFailureReason) else {
+            logger.write("Suppressed repeated failure dialog: \(reason)")
+            return
+        }
+        presentedFailureReason = reason
+        showAlert(title: title, message: reason)
     }
 
     private static func shortFailureSummary(_ reason: String) -> String {
@@ -860,6 +937,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return oneLine.count > 42 ? String(oneLine.prefix(42)) + "…" : oneLine
+    }
+
+    /// Extracts the reason the engine emitted instead of showing UI itself.
+    private static func menubarError(from output: String) -> String? {
+        let values = ["AUTO_RECOVER_ERROR_BEGIN", "MENUBAR_ERROR_BEGIN"]
+        for beginMarker in values {
+            let endMarker = beginMarker.replacingOccurrences(of: "_BEGIN", with: "_END")
+            guard let beginRange = output.range(of: beginMarker),
+                  let endRange = output.range(of: endMarker, range: beginRange.upperBound..<output.endIndex) else {
+                continue
+            }
+            let reason = output[beginRange.upperBound..<endRange.lowerBound]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reason.isEmpty { return reason }
+        }
+        return nil
     }
 
     private static func autoRecoverError(from output: String) -> String? {
@@ -940,8 +1033,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showFailureDetail(_ sender: Any?) {
-        guard let lastFailureDetail else { return }
-        showAlert(title: "Antigravity 启动失败", message: lastFailureDetail)
+        // A launch failure is more specific than a status-probe failure, so it
+        // wins; a status failure is still shown when it is all we have.
+        if let lastFailureDetail {
+            showAlert(title: "Antigravity 启动失败", message: lastFailureDetail)
+        } else if let lastStatusError {
+            showAlert(title: "状态检查失败", message: lastStatusError)
+        }
     }
 
     @objc private func openLogs(_ sender: Any?) {

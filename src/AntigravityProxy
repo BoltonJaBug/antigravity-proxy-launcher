@@ -29,6 +29,9 @@ REGION_CHECK_ENABLED="${ANTIGRAVITY_REGION_CHECK:-1}"
 UNSUPPORTED_REGIONS="${ANTIGRAVITY_UNSUPPORTED_REGIONS:-CN,HK,MO,RU,BY,IR,KP,SY,CU}"
 IP_INFO_URL="${ANTIGRAVITY_IP_INFO_URL:-http://ip-api.com/json/?fields=status,message,query,country,regionName,city,isp,org,as,asname,mobile,proxy,hosting&lang=zh-CN}"
 IP_INFO_TIMEOUT_SECONDS="${ANTIGRAVITY_IP_INFO_TIMEOUT:-6}"
+# UI channels are injectable so tests can observe whether the launcher tried to
+# show a dialog or a notification at all.
+OSASCRIPT_BIN="${ANTIGRAVITY_OSASCRIPT_BIN:-/usr/bin/osascript}"
 
 HTTP_PROXY_URL=''
 HTTPS_PROXY_URL=''
@@ -44,6 +47,13 @@ AUTO_RECOVER=0
 AGY_CLI_EXEC=0
 NONINTERACTIVE=0
 IP_INFO_MODE=0
+# Probe/report modes are polled by the menu bar every few seconds. They must
+# never show UI: one failed poll used to open a modal dialog, and the next poll
+# opened another one, which stole focus from every other menu action.
+PROBE_MODE=0
+# Set when the menu bar drives this run. The menu bar presents its own dialog, so
+# the engine must stay silent or the user gets two interruptions per click.
+MENUBAR_HOSTED=0
 
 usage() {
   cat <<'USAGE'
@@ -65,13 +75,13 @@ USAGE
 
 for arg in "$@"; do
   case "$arg" in
-    --dry-run) DRY_RUN=1 ;;
-    --print-config) PRINT_CONFIG=1 ;;
-    --check-region) CHECK_REGION=1 ;;
-    --status) STATUS_MODE=1 ;;
-    --ip-info) IP_INFO_MODE=1 ;;
-    --noninteractive) NONINTERACTIVE=1 ;;
-    --auto-recover) AUTO_RECOVER=1; NONINTERACTIVE=1 ;;
+    --dry-run) DRY_RUN=1; MENUBAR_HOSTED=1 ;;
+    --print-config) PRINT_CONFIG=1; PROBE_MODE=1 ;;
+    --check-region) CHECK_REGION=1; PROBE_MODE=1 ;;
+    --status) STATUS_MODE=1; PROBE_MODE=1 ;;
+    --ip-info) IP_INFO_MODE=1; PROBE_MODE=1 ;;
+    --noninteractive) NONINTERACTIVE=1; MENUBAR_HOSTED=1 ;;
+    --auto-recover) AUTO_RECOVER=1; NONINTERACTIVE=1; PROBE_MODE=1 ;;
     --agy-cli-exec) AGY_CLI_EXEC=1 ;;
     --help) usage; exit 0 ;;
     --version) printf '%s\n' "$VERSION"; exit 0 ;;
@@ -81,7 +91,9 @@ done
 
 notify() {
   [[ "${ANTIGRAVITY_SUPPRESS_NOTIFICATIONS:-0}" == '1' ]] && return 0
-  /usr/bin/osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT' || true
+  (( PROBE_MODE )) && return 0
+  (( MENUBAR_HOSTED )) && return 0
+  "$OSASCRIPT_BIN" - "$1" >/dev/null 2>&1 <<'APPLESCRIPT' || true
 on run argv
   display notification (item 1 of argv) with title "Antigravity Proxy"
 end run
@@ -91,16 +103,60 @@ APPLESCRIPT
 show_error() {
   local message
   message=$(/usr/bin/printf '%b' "$1")
+  # Automatic recovery and probe modes are driven by the 1-20s status poll; a
+  # dialog or notification here fires once per cycle and steals focus from the
+  # menu itself. Stay silent, but keep the reason machine readable.
+  if (( PROBE_MODE )); then
+    if (( NONINTERACTIVE )); then
+      printf 'AUTO_RECOVER_ERROR_BEGIN\n%s\nAUTO_RECOVER_ERROR_END\n' "$message"
+    fi
+    return 1
+  fi
+  # The menu bar is the presenter for its own actions; emit the reason instead
+  # of opening a second window on top of it.
+  if (( MENUBAR_HOSTED )); then
+    printf 'AUTO_RECOVER_ERROR_BEGIN\n%s\nAUTO_RECOVER_ERROR_END\n' "$message"
+    return 1
+  fi
   if (( NONINTERACTIVE )); then
     notify "$message"
     printf 'AUTO_RECOVER_ERROR_BEGIN\n%s\nAUTO_RECOVER_ERROR_END\n' "$message"
     return 1
   fi
-  /usr/bin/osascript - "Antigravity Proxy" "$message" >/dev/null 2>&1 <<'APPLESCRIPT' || true
+  "$OSASCRIPT_BIN" - "Antigravity Proxy" "$message" >/dev/null 2>&1 <<'APPLESCRIPT' || true
 on run argv
   display dialog (item 2 of argv) with title (item 1 of argv) buttons {"关闭"} default button "关闭" with icon caution
 end run
 APPLESCRIPT
+}
+
+# Emit the machine-readable failure the menu bar parses. Probe modes must never
+# block on UI, so the reason travels on stdout instead of a modal dialog.
+report_probe_failure() {
+  local summary="$1" message="$2"
+  if (( STATUS_MODE )); then
+    printf 'STATUS_ERROR=%s\n' "$summary"
+  elif (( CHECK_REGION )); then
+    printf 'PROXY_COUNTRY=unknown\n'
+    printf 'REGION_CHECK_ERROR=%s\n' "$summary"
+  elif (( IP_INFO_MODE )); then
+    IP_INFO_STATUS='error'
+    IP_ADDRESS='未知'
+    IP_LOCATION='未知'
+    IP_PROVIDER='未知'
+    IP_ASN='未知'
+    IP_NETWORK_TYPE='未知'
+    IP_INFO_SOURCE='ip-api.com'
+    IP_INFO_ERROR="$summary"
+    print_ip_info
+  elif (( AUTO_RECOVER || NONINTERACTIVE )); then
+    # The menu bar parses this block out of stdout for background recovery.
+    [[ -n "$summary" ]] && printf 'AUTO_RECOVER_ERROR_BEGIN\n%s\nAUTO_RECOVER_ERROR_END\n' "$summary"
+  else
+    printf 'ERROR=%s\n' "$summary"
+    [[ -n "$message" ]] && printf '%s\n' "$message" >&2
+  fi
+  return 1
 }
 
 confirm_region_warning() {
@@ -115,7 +171,7 @@ confirm_region_warning() {
     'User location is not supported for the API use.' \
     '请把代理客户端切换到美国、日本或新加坡等支持地区的节点，再重新启动。' \
     '如果仍然继续，Antigravity 很可能继续白屏。')
-  result=$(/usr/bin/osascript - "Antigravity Proxy" "$message" 2>/dev/null <<'APPLESCRIPT'
+  result=$("$OSASCRIPT_BIN" - "Antigravity Proxy" "$message" 2>/dev/null <<'APPLESCRIPT'
 on run argv
   display dialog (item 2 of argv) with title (item 1 of argv) buttons {"取消启动", "仍然继续"} default button "取消启动" cancel button "取消启动" with icon caution
 end run
@@ -642,6 +698,10 @@ print_runtime_status() {
     printf 'AGY_CLI_INSTALLED=0\n'
   fi
   printf 'AGY_CLI_BIN=%s\n' "$AGY_CLI_BIN"
+  if (( ready == 0 )); then
+    printf 'PROXY_ERROR=代理 %s:%s 未运行。\n' "$PROXY_HOST" "$PROXY_PORT"
+  fi
+  [[ -n "${STATUS_ERROR:-}" ]] && printf 'STATUS_ERROR=%s\n' "$STATUS_ERROR"
 }
 
 run_agy_cli() {
@@ -697,6 +757,12 @@ print_config() {
 }
 
 if ! configure_proxy; then
+  if (( PROBE_MODE )); then
+    report_probe_failure \
+      '未检测到有效的 HTTP/HTTPS 代理。' \
+      "未检测到有效的 HTTP/HTTPS 代理。请在代理客户端中开启 macOS 系统代理；如果客户端不设置系统代理，请在 ${CONFIG_FILE} 中填写 ANTIGRAVITY_PROXY_URL。"
+    exit 1
+  fi
   show_error "未检测到有效的 HTTP/HTTPS 代理。\n\n请在代理客户端中开启 macOS 系统代理；启动器会自动读取实际端口。如果客户端不设置系统代理，请在 ${CONFIG_FILE} 中填写 ANTIGRAVITY_PROXY_URL。"
   exit 1
 fi
@@ -739,6 +805,10 @@ if (( AGY_CLI_EXEC )); then
 fi
 
 if ! proxy_ready; then
+  if (( PROBE_MODE )); then
+    report_probe_failure "代理 ${PROXY_HOST}:${PROXY_PORT} 未运行。" "请先打开代理客户端，确认 HTTP/Mixed 端口已启用。"
+    exit 1
+  fi
   show_error "代理 ${PROXY_HOST}:${PROXY_PORT} 未运行。\n\n请先打开代理客户端，确认 HTTP/Mixed 端口已启用，然后重新打开 Antigravity Proxy。"
   exit 1
 fi
@@ -753,6 +823,10 @@ for attempt in {1..$HEALTH_ATTEMPTS}; do
 done
 
 if (( healthy == 0 )); then
+  if (( PROBE_MODE )); then
+    report_probe_failure "代理 ${PROXY_HOST}:${PROXY_PORT} 已监听，但无法连接 Google。" "请切换节点，确认节点支持 Google 与 Antigravity。"
+    exit 1
+  fi
   show_error "代理 ${PROXY_HOST}:${PROXY_PORT} 已监听，但无法连接 Google。\n\n请切换节点，确认节点支持 Google 与 Antigravity，然后重新打开 Antigravity Proxy。"
   exit 1
 fi
@@ -788,7 +862,7 @@ if [[ -n "$pid" ]]; then
   else
     notify "检测到 Antigravity 旧实例的代理与当前代理不一致，正在重启。"
   fi
-  /usr/bin/osascript -e 'tell application id "com.google.antigravity" to quit' >/dev/null 2>&1 || true
+  "$OSASCRIPT_BIN" -e 'tell application id "com.google.antigravity" to quit' >/dev/null 2>&1 || true
 
   if ! wait_for_main_exit; then
     if (( ! AUTO_RECOVER )); then

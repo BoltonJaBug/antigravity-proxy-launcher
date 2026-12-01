@@ -11,6 +11,9 @@ ENGINE="$APP/Contents/Resources/AntigravityProxy"
 /bin/zsh -n "$ROOT_DIR/src/AntigravityProxy"
 /bin/zsh -n "$ROOT_DIR/tests/health-check.test.sh"
 /bin/zsh -n "$ROOT_DIR/tests/health-config.test.sh"
+/bin/zsh -n "$ROOT_DIR/tests/probe-silence.test.sh"
+/bin/zsh -n "$ROOT_DIR/tests/alert-gate.test.sh"
+/bin/zsh -n "$ROOT_DIR/tests/menubar-alert-dedup.test.sh"
 OUTPUT_DIR="$TEST_OUTPUT" "$ROOT_DIR/scripts/build-app.sh"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
@@ -227,5 +230,18 @@ printf 'old server log\n' > "$STARTUP_TEST_HOME/Library/Logs/Antigravity/languag
 # Regression test: the HEALTH_* tuning keys must be configurable through the
 # documented config file, not only through environment variables.
 "$ROOT_DIR/tests/health-config.test.sh"
+
+# Regression test: polled probe modes must never open UI. The menu bar runs
+# --status/--ip-info every few seconds; a dialog per poll stacked modal windows
+# and stole focus from the menu.
+"$ROOT_DIR/tests/probe-silence.test.sh"
+
+# Regression test: a repeated failure must alert once, and polling paths must
+# never alert at all.
+"$ROOT_DIR/tests/menubar-alert-dedup.test.sh"
+
+# Regression test: the de-duplication rule is executed, not just grepped. The
+# static sibling test stayed green when the real guard was deleted.
+"$ROOT_DIR/tests/alert-gate.test.sh"
 
 printf 'All tests passed.\n'
