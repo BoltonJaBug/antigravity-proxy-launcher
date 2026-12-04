@@ -14,6 +14,8 @@ ENGINE="$APP/Contents/Resources/AntigravityProxy"
 /bin/zsh -n "$ROOT_DIR/tests/probe-silence.test.sh"
 /bin/zsh -n "$ROOT_DIR/tests/alert-gate.test.sh"
 /bin/zsh -n "$ROOT_DIR/tests/menubar-alert-dedup.test.sh"
+/bin/zsh -n "$ROOT_DIR/tests/launch-lifecycle.test.sh"
+/bin/zsh -n "$ROOT_DIR/tests/startup-relaunch.test.sh"
 OUTPUT_DIR="$TEST_OUTPUT" "$ROOT_DIR/scripts/build-app.sh"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
@@ -24,7 +26,7 @@ OUTPUT_DIR="$TEST_OUTPUT" "$ROOT_DIR/scripts/build-app.sh"
 [[ "$(/usr/bin/plutil -extract LSUIElement raw -o - "$APP/Contents/Info.plist")" == 'true' ]]
 [[ "$(/usr/bin/plutil -extract LSMultipleInstancesProhibited raw -o - "$APP/Contents/Info.plist")" == 'true' ]]
 
-"$LAUNCHER" --version | /usr/bin/grep -qx '1.6.0'
+"$LAUNCHER" --version | /usr/bin/grep -qx '1.6.1'
 [[ -x "$APP/Contents/Resources/AntigravityCLI.command" ]]
 
 TEST_CONFIG="$TEST_OUTPUT/nonexistent.conf"
@@ -243,5 +245,14 @@ printf 'old server log\n' > "$STARTUP_TEST_HOME/Library/Logs/Antigravity/languag
 # Regression test: the de-duplication rule is executed, not just grepped. The
 # static sibling test stayed green when the real guard was deleted.
 "$ROOT_DIR/tests/alert-gate.test.sh"
+
+# Regression test: a 120 ms relaunch helper must not end a launch session. After
+# the 2.38.0 update the menu bar failed the session on that helper's exit and
+# auto-recovery killed the healthy app in a loop.
+"$ROOT_DIR/tests/launch-lifecycle.test.sh"
+
+# Regression test: a launch that produces no process is retried once instead of
+# being reported as a crash while the app was never actually started.
+"$ROOT_DIR/tests/startup-relaunch.test.sh"
 
 printf 'All tests passed.\n'

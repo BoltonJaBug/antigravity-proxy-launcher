@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.6.1
+
+- Stop a relaunch helper from ending a launch session. Antigravity, its Squirrel
+  update relay and its Electron helpers all share `com.google.antigravity`; after
+  the 2.38.0 update the relay announced a launch and exited 0.12 s later, the menu
+  bar recorded a failed launch, and automatic recovery then killed the healthy
+  app and restarted it in a loop. A process that lives under a second is now
+  ignored, and an exit during startup is only a failure once the status probe
+  confirms no main process is left, after a two second grace window.
+- Treat "no main process" as a window measured from the last sighting instead of
+  from the start of the launch, so a process handover no longer looks like a crash.
+- Relaunch Antigravity once when the launch request was accepted but produced no
+  process. During an in-place update macOS routes `open` to the instance that is
+  still quitting, and the launch was previously reported as a crash.
+- Wait for LaunchServices to release the bundle before relaunching an existing
+  instance, and do not report a normal app exit as a launch failure.
+
 ## 1.6.0
 
 - Stop background status polling from opening a modal dialog. A failed probe used

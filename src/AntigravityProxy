@@ -3,7 +3,7 @@
 # Electron stays direct/local; only language_server inherits the proxy env.
 set -u
 
-VERSION='1.6.0'
+VERSION='1.6.1'
 ANTIGRAVITY_APP_FROM_ENV="${ANTIGRAVITY_APP:-}"
 AGY_CLI_BIN_FROM_ENV="${AGY_CLI_BIN:-}"
 NO_PROXY_FROM_ENV="${ANTIGRAVITY_NO_PROXY:-}"
@@ -25,6 +25,10 @@ HEALTH_MAX_TIME_SECONDS="${ANTIGRAVITY_HEALTH_MAX_TIME:-25}"
 REGION_CHECK_URL="${ANTIGRAVITY_REGION_CHECK_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
 REGION_CHECK_TIMEOUT_SECONDS="${ANTIGRAVITY_REGION_CHECK_TIMEOUT:-8}"
 STARTUP_CHECK_SECONDS="${ANTIGRAVITY_STARTUP_CHECK_SECONDS:-35}"
+# How long the startup monitor waits without any main process before treating the
+# launch as failed. Measured from the last sighting, not from the start, so a
+# handover between two Antigravity processes is not a failure.
+STARTUP_MISSING_SECONDS="${ANTIGRAVITY_STARTUP_MISSING_SECONDS:-5}"
 REGION_CHECK_ENABLED="${ANTIGRAVITY_REGION_CHECK:-1}"
 UNSUPPORTED_REGIONS="${ANTIGRAVITY_UNSUPPORTED_REGIONS:-CN,HK,MO,RU,BY,IR,KP,SY,CU}"
 IP_INFO_URL="${ANTIGRAVITY_IP_INFO_URL:-http://ip-api.com/json/?fields=status,message,query,country,regionName,city,isp,org,as,asname,mobile,proxy,hosting&lang=zh-CN}"
@@ -589,13 +593,29 @@ log_lines_since() {
   fi
 }
 
+# Starts the app with the proxy environment.
+#
+# Extracted because startup may need to issue it twice. During an in-place update
+# LaunchServices still routes the request to the instance that is quitting, `open`
+# returns successfully, and no new main process ever appears -- which used to be
+# reported as "主程序启动后已退出" even though the launch was never delivered.
+launch_antigravity() {
+  /usr/bin/open \
+    --env "HTTP_PROXY=${HTTP_PROXY_URL}" \
+    --env "HTTPS_PROXY=${HTTPS_PROXY_URL}" \
+    --env "GRPC_PROXY=${GRPC_PROXY_URL}" \
+    --env "NO_PROXY=${NO_PROXY_VALUE}" \
+    -a "$ANTIGRAVITY_APP" \
+    --args --no-proxy-server --remote-debugging-port=0
+}
+
 diagnose_startup() {
   local main_log="$HOME/Library/Logs/Antigravity/main.log"
   local server_log="$HOME/Library/Logs/Antigravity/language_server.log"
   local main_start="$1" main_first="$2" server_start="$3" server_first="$4"
   local deadline=$((SECONDS + STARTUP_CHECK_SECONDS))
-  local main_new='' server_new='' started_at=$SECONDS startup_ok=0
-  local network_error_seen_at=0
+  local main_new='' server_new='' startup_ok=0
+  local network_error_seen_at=0 missing_since=$SECONDS relaunched=0
 
   while (( SECONDS < deadline )); do
     main_new=$(log_lines_since "$main_log" "$main_start" "$main_first")
@@ -623,9 +643,23 @@ diagnose_startup() {
       network_error_seen_at=0
     fi
 
-    if (( SECONDS - started_at >= 5 )) && [[ -z "$(main_pid)" ]]; then
-      show_error "Antigravity 主程序启动后已退出，界面未能正常打开。\n\n请确认官方 Antigravity 仍安装在：\n${ANTIGRAVITY_APP}"
-      return 1
+    # A full window without any main process is a failed launch, but the window
+    # is measured from the last sighting so a process handover resets it. The
+    # relaunch needs a function to be present: the test harness evaluates this
+    # body on its own and must never reach /usr/bin/open.
+    if [[ -z "$(main_pid)" ]]; then
+      if (( SECONDS - missing_since >= STARTUP_MISSING_SECONDS )); then
+        if (( relaunched == 0 )) && (( $+functions[launch_antigravity] )); then
+          relaunched=1
+          missing_since=$SECONDS
+          launch_antigravity >/dev/null 2>&1 || true
+        else
+          show_error "Antigravity 主程序启动后已退出，界面未能正常打开。\n\n请确认官方 Antigravity 仍安装在：\n${ANTIGRAVITY_APP}"
+          return 1
+        fi
+      fi
+    else
+      missing_since=$SECONDS
     fi
 
     /bin/sleep 1
@@ -876,6 +910,12 @@ if [[ -n "$pid" ]]; then
       exit 1
     fi
   fi
+
+  # The process is gone before LaunchServices forgets the bundle. Opening inside
+  # that gap gets answered with "already running", the request is applied to the
+  # dying registration, and no new process appears. One second here keeps the
+  # restart reliable; the monitor still retries once as a second line of defence.
+  /bin/sleep 1
 fi
 
 main_log="$HOME/Library/Logs/Antigravity/main.log"
@@ -885,12 +925,6 @@ main_log_first=$(log_first_line "$main_log")
 server_log_start=$(log_line_count "$server_log")
 server_log_first=$(log_first_line "$server_log")
 
-/usr/bin/open \
-  --env "HTTP_PROXY=${HTTP_PROXY_URL}" \
-  --env "HTTPS_PROXY=${HTTPS_PROXY_URL}" \
-  --env "GRPC_PROXY=${GRPC_PROXY_URL}" \
-  --env "NO_PROXY=${NO_PROXY_VALUE}" \
-  -a "$ANTIGRAVITY_APP" \
-  --args --no-proxy-server --remote-debugging-port=0
+launch_antigravity
 
 diagnose_startup "$main_log_start" "$main_log_first" "$server_log_start" "$server_log_first"

@@ -22,7 +22,7 @@ OUTPUT_DIR="$TEST_OUTPUT" "$ROOT_DIR/scripts/build-menubar-app.sh"
 [[ "$(/usr/bin/plutil -extract LSUIElement raw -o - "$APP/Contents/Info.plist")" == 'true' ]]
 [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist")" == 'io.github.antigravity-proxy.launcher' ]]
 
-"$WRAPPER" --version | /usr/bin/grep -qx '1.6.0'
+"$WRAPPER" --version | /usr/bin/grep -qx '1.6.1'
 
 FAKE_AGY="$TEST_OUTPUT/fake-agy"
 cat > "$FAKE_AGY" <<'SCRIPT'

@@ -123,6 +123,46 @@ enum AlertGate {
     }
 }
 
+/// Decides when an Antigravity exit really ends the current launch attempt.
+///
+/// `com.google.antigravity` is shared by the app, its Squirrel update relay and
+/// Electron helpers. After the 2.38.0 update the relay announced a launch and
+/// exited 0.12 s later while the real app was still coming up. The menu bar read
+/// that pair as a failed launch, killed the healthy process through automatic
+/// recovery and started it again -- six rounds in two minutes, each one closing
+/// the window the user had just seen.
+///
+/// Extracted as pure rules so the behaviour is executable in tests, the same way
+/// AlertGate is: a static grep cannot prove that a 120 ms process no longer ends
+/// a session.
+enum LaunchLifecycle {
+    /// A process that lived shorter than this is a relaunch helper, not the app.
+    static let transientLifetime: TimeInterval = 1
+    /// How long the status probe gets to confirm that nothing is left behind.
+    static let terminationGrace: TimeInterval = 2
+
+    /// True when the process lived too briefly to have been the app itself.
+    static func isTransient(lifetime: TimeInterval) -> Bool {
+        lifetime >= 0 && lifetime < transientLifetime
+    }
+
+    /// True once an observed exit is confirmed by the status probe.
+    ///
+    /// Both windows must elapse: the grace period after the exit, and the full
+    /// launch observation window. Sharing the observation window keeps this in
+    /// agreement with the "no main process showed up" rule that runs when no
+    /// exit notification ever arrives.
+    static func confirmsExit(
+        launchStartedAt: Date,
+        exitObservedAt: Date,
+        now: Date,
+        observationTimeout: TimeInterval
+    ) -> Bool {
+        now.timeIntervalSince(exitObservedAt) >= terminationGrace
+            && now.timeIntervalSince(launchStartedAt) >= observationTimeout
+    }
+}
+
 private final class FileLogger {
     private let queue = DispatchQueue(label: "io.github.antigravity-proxy.menubar.log")
     private let fileURL: URL
@@ -230,7 +270,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var watchedPID: String?
     private var watchedSince: Date?
     private var launchObservationStartedAt: Date?
-    private var observedDirectLaunchPID: String?
+    /// When an exit arrived while a launch was still pending. The failure itself
+    /// is recorded later, after LaunchLifecycle.confirmsExit() and the probe.
+    private var startupTerminationObservedAt: Date?
+    /// PIDs that appeared without us. A set rather than a single value: an
+    /// update handover runs the app and its relay with different PIDs at the same
+    /// time, and keeping only the last one dropped the real app when the relay
+    /// exited first.
+    private var directLaunchPIDs: Set<String> = []
+    /// Launch time per PID, so an exit can be told apart from a relaunch helper.
+    private var processLaunchTimes: [String: Date] = [:]
     private var promptedExistingPID: String?
     private var autoRecoverySuppressed = false
     private var lastFailureDetail: String?
@@ -302,43 +351,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         guard bundleIdentifier == "com.google.antigravity" else { return }
 
-        logger.write("Antigravity \(launched ? "launch" : "exit") detected")
+        let pid = String(application.processIdentifier)
+        let now = Date()
+        logger.write("Antigravity \(launched ? "launch" : "exit") detected (pid \(pid))")
+
         if launched {
             autoRecoverySuppressed = false
             lastFailureDetail = nil
             watchedPID = nil
             watchedSince = nil
-            launchObservationStartedAt = operationProcess == nil ? Date() : nil
-            observedDirectLaunchPID = operationProcess == nil ? String(application.processIdentifier) : nil
+            startupTerminationObservedAt = nil
+            pruneLaunchTimes(now: now)
+            processLaunchTimes[pid] = now
+            // A launch we started ourselves is not an observation target; the
+            // engine already owns its lifecycle and reports the outcome.
             if operationProcess == nil {
+                directLaunchPIDs.insert(pid)
+                launchObservationStartedAt = now
                 state = .checking
                 updateInterface()
-            }
-        } else {
-            if observedDirectLaunchPID == String(application.processIdentifier) {
-                observedDirectLaunchPID = nil
-            }
-            if promptedExistingPID == String(application.processIdentifier) {
-                promptedExistingPID = nil
-            }
-            let startupWasPending: Bool
-            if operationProcess == nil, launchObservationStartedAt != nil {
-                switch state {
-                case .checking, .launching:
-                    startupWasPending = true
-                default:
-                    startupWasPending = false
-                }
             } else {
-                startupWasPending = false
+                launchObservationStartedAt = nil
             }
-            launchObservationStartedAt = nil
-            if startupWasPending {
-                recordFailure("Antigravity 在完成网络接管前退出，未能进入可用的代理会话。请确认节点和代理客户端正常，然后重新尝试启动。", announce: false)
-                return
-            }
+            scheduleRefresh(after: 1.5)
+            return
         }
-        scheduleRefresh(after: launched ? 1.5 : 0.5)
+
+        directLaunchPIDs.remove(pid)
+        if promptedExistingPID == pid {
+            promptedExistingPID = nil
+        }
+
+        // A relaunch helper shares the bundle id and lives for a fraction of a
+        // second. Its exit says nothing about the app the user is waiting for,
+        // so it must not touch the pending launch observation.
+        let lifetime = processLaunchTimes.removeValue(forKey: pid).map { now.timeIntervalSince($0) }
+        if let lifetime, LaunchLifecycle.isTransient(lifetime: lifetime) {
+            logger.write("Ignoring transient Antigravity process exit after \(Int(lifetime * 1000)) ms")
+            return
+        }
+
+        let stateWasPending: Bool
+        switch state {
+        case .checking, .launching:
+            stateWasPending = true
+        default:
+            stateWasPending = false
+        }
+        let startupWasPending = operationProcess == nil && launchObservationStartedAt != nil && stateWasPending
+
+        // Never fail on the notification alone. The exit may belong to a process
+        // that was handing the launch to another; only the engine's probe can
+        // say that no Antigravity main process is left. Record when the exit was
+        // seen and let handleStatusOutput() decide, after the grace window.
+        if startupWasPending {
+            startupTerminationObservedAt = now
+            state = .checking
+            updateInterface()
+            logger.write("Antigravity exit during startup; waiting \(LaunchLifecycle.terminationGrace)s for the status probe to confirm")
+            scheduleRefresh(after: LaunchLifecycle.terminationGrace)
+            return
+        }
+
+        // Not a pending launch: this was the app closing normally. Drop the
+        // observation so a later empty poll reports "not running" instead of a
+        // stale launch failure.
+        launchObservationStartedAt = nil
+        startupTerminationObservedAt = nil
+        scheduleRefresh(after: 0.5)
+    }
+
+    private func pruneLaunchTimes(now: Date) {
+        guard processLaunchTimes.count > 8 else { return }
+        processLaunchTimes = processLaunchTimes.filter { now.timeIntervalSince($0.value) < 120 }
     }
 
     private func scheduleRefresh(after delay: TimeInterval) {
@@ -678,17 +763,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if status.pid.isEmpty {
             watchedPID = nil
             watchedSince = nil
-            observedDirectLaunchPID = nil
+            directLaunchPIDs.removeAll()
             promptedExistingPID = nil
-            if let launchObservationStartedAt {
-                if Date().timeIntervalSince(launchObservationStartedAt) < directLaunchObservationTimeout {
+            if let launchStartedAt = launchObservationStartedAt {
+                let now = Date()
+                // One confirmation point for both failure shapes: an exit that
+                // was seen (grace period plus the observation window) and a
+                // launch that never produced a process at all (observation
+                // window alone).
+                let confirmed: Bool
+                if let exitObservedAt = startupTerminationObservedAt {
+                    confirmed = LaunchLifecycle.confirmsExit(
+                        launchStartedAt: launchStartedAt,
+                        exitObservedAt: exitObservedAt,
+                        now: now,
+                        observationTimeout: directLaunchObservationTimeout
+                    )
+                } else {
+                    confirmed = now.timeIntervalSince(launchStartedAt) >= directLaunchObservationTimeout
+                }
+                guard confirmed else {
                     state = .checking
                     updateInterface()
                     scheduleRefresh(after: activeRefreshInterval)
                     return
                 }
+                let exitWasObserved = startupTerminationObservedAt != nil
                 self.launchObservationStartedAt = nil
-                recordFailure("Antigravity 启动后 \(Int(directLaunchObservationTimeout)) 秒内未检测到官方主进程。请确认应用已安装且未被系统拦截，然后重新尝试启动。", announce: false)
+                self.startupTerminationObservedAt = nil
+                if exitWasObserved {
+                    recordFailure("Antigravity 在完成网络接管前退出，未能进入可用的代理会话。请确认节点和代理客户端正常，然后重新尝试启动。", announce: false)
+                } else {
+                    recordFailure("Antigravity 启动后 \(Int(directLaunchObservationTimeout)) 秒内未检测到官方主进程。请确认应用已安装且未被系统拦截，然后重新尝试启动。", announce: false)
+                }
                 return
             }
             state = .waitingForProxy(proxyReady: status.proxyIsReady)
@@ -699,6 +806,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             scheduleRefresh(after: passiveRefreshInterval)
             return
         }
+
+        // A live main process supersedes an exit that was observed earlier: the
+        // process that left was a handover, not the app.
+        startupTerminationObservedAt = nil
 
         if status.hasProxyEnvironment && !status.mainIsBlank {
             watchedPID = nil
@@ -731,7 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        if observedDirectLaunchPID == status.pid {
+        if directLaunchPIDs.contains(status.pid) {
             beginOperation(arguments: ["--auto-recover"], automatic: true)
             return
         }
@@ -807,6 +918,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshTimer?.invalidate()
         refreshTimer = nil
         launchObservationStartedAt = nil
+        startupTerminationObservedAt = nil
+        // The takeover this operation performs is the response owed to those
+        // launches; keeping them would make the next poll start it again.
+        directLaunchPIDs.removeAll()
 
         if automatic {
             state = .autoRecovering
@@ -903,6 +1018,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watchedPID = nil
         watchedSince = nil
         launchObservationStartedAt = nil
+        startupTerminationObservedAt = nil
+        directLaunchPIDs.removeAll()
         autoRecoverySuppressed = true
         lastFailureDetail = reason
         state = .failed(Self.shortFailureSummary(reason))
